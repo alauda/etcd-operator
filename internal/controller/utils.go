@@ -267,6 +267,11 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 		}
 	}
 
+	// Apply affinity from PodTemplate if provided
+	if ec.Spec.PodTemplate != nil && ec.Spec.PodTemplate.Spec != nil && ec.Spec.PodTemplate.Spec.Affinity != nil {
+		podSpec.Affinity = ec.Spec.PodTemplate.Spec.Affinity.DeepCopy()
+	}
+
 	// Apply default labels
 	maps.Copy(podTemplateMetadata.Labels, labels)
 

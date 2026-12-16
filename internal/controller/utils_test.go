@@ -681,6 +681,73 @@ func TestCreateOrPatchStatefulSetWithPodLabels(t *testing.T) {
 	}
 }
 
+func TestCreateOrPatchStatefulSetWithPodAffinity(t *testing.T) {
+	ctx := t.Context()
+	logger := log.FromContext(ctx)
+
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = ecv1alpha1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+
+	affinity := &corev1.Affinity{
+		PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{
+				{
+					TopologyKey: "kubernetes.io/hostname",
+					LabelSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{"app": "test-etcd"},
+					},
+				},
+			},
+		},
+	}
+
+	tests := []struct {
+		name             string
+		podTemplate      *ecv1alpha1.PodTemplate
+		expectedAffinity *corev1.Affinity
+	}{
+		{
+			name: "applies pod template affinity",
+			podTemplate: &ecv1alpha1.PodTemplate{
+				Spec: &ecv1alpha1.EtcdPodTemplateSpec{Affinity: affinity},
+			},
+			expectedAffinity: affinity,
+		},
+		{
+			name:             "leaves affinity unset without pod template spec",
+			podTemplate:      &ecv1alpha1.PodTemplate{},
+			expectedAffinity: nil,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+			ec := &ecv1alpha1.EtcdCluster{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-etcd-affinity",
+					Namespace: "default",
+				},
+				Spec: ecv1alpha1.EtcdClusterSpec{
+					Size:        3,
+					Version:     "3.5.17",
+					PodTemplate: tt.podTemplate,
+				},
+			}
+
+			err := createOrPatchStatefulSet(ctx, logger, ec, fakeClient, 3, scheme)
+			assert.NoError(t, err)
+
+			sts := &appsv1.StatefulSet{}
+			err = fakeClient.Get(ctx, client.ObjectKey{Name: ec.Name, Namespace: ec.Namespace}, sts)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.expectedAffinity, sts.Spec.Template.Spec.Affinity, "case %d", i)
+		})
+	}
+}
+
 func TestCreatingArgs(t *testing.T) {
 	tests := []struct {
 		testName       string

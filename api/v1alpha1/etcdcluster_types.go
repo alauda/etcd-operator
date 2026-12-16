@@ -54,6 +54,13 @@ type EtcdClusterSpec struct {
 type PodTemplate struct {
 	// Metadata is the metadata to add to the pod.
 	Metadata *PodMetadata `json:"metadata,omitempty"`
+	// Spec contains pod-level scheduling configuration for the etcd pods.
+	Spec *EtcdPodTemplateSpec `json:"spec,omitempty"`
+}
+
+type EtcdPodTemplateSpec struct {
+	// Affinity specifies the pod's scheduling constraints.
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 }
 
 type PodMetadata struct {
