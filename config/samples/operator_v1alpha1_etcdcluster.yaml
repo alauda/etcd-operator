@@ -8,4 +8,8 @@ metadata:
 spec:
   version: v3.5.21
   size: 3
+  # etcd >= 3.5.19: enable /livez and /readyz on a dedicated HTTP listener.
+  # Restrict access to this unauthenticated metrics port to trusted sources.
+  etcdOptions:
+    - --listen-metrics-urls=http://0.0.0.0:2381
   tls:

@@ -85,15 +85,35 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return res, err
 	}
 
+	// Guard bootstrap, membership changes and steady-state rollouts alike.
+	if err := checkEtcdVersion(state.sts, state.cluster.Spec.Version); err != nil {
+		r.reportPendingRollout(state)
+		log.FromContext(ctx).Info("Blocked etcd version change", "reason", err.Error())
+		if r.Recorder != nil {
+			r.Recorder.Event(state.cluster, corev1.EventTypeWarning, "EtcdVersionUpgradeBlocked", err.Error())
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if bootstrapRes, err := r.bootstrapStatefulSet(ctx, state); err != nil || !bootstrapRes.IsZero() {
 		return bootstrapRes, err
 	}
 
 	if err = r.performHealthChecks(ctx, state); err != nil {
+		r.reportPendingRollout(state)
 		return ctrl.Result{}, err
 	}
 
 	return r.reconcileClusterState(ctx, state)
+}
+
+func (r *EtcdClusterReconciler) reportPendingRollout(s *reconcileState) {
+	if r.Recorder == nil || s.sts == nil || s.sts.Status.CurrentRevision == "" ||
+		s.sts.Status.CurrentRevision == s.sts.Status.UpdateRevision {
+		return
+	}
+	r.Recorder.Event(s.cluster, corev1.EventTypeNormal, "EtcdRolloutPending",
+		"If stalled, verify quorum and the running etcd versions, correct the CR and StatefulSet template to a compatible image/configuration, then recreate only the failed Pod if needed. Preserve PVCs; never force a downgrade.")
 }
 
 // fetchAndValidateState retrieves the EtcdCluster and its StatefulSet and ensures
@@ -271,12 +291,38 @@ func (r *EtcdClusterReconciler) reconcileClusterState(ctx context.Context, s *re
 					// The member is not promoted yet, so we error out and requeue via the caller.
 					return ctrl.Result{}, err
 				}
+				return ctrl.Result{RequeueAfter: requeueDuration}, nil
 			} else {
 				// Learner is not yet ready. We can't add another learner or proceed further until this one is promoted.
 				logger.Info("The learner member isn't ready to be promoted yet", "learnerID", learner)
 				return ctrl.Result{RequeueAfter: requeueDuration}, nil
 			}
 		}
+	}
+
+	// Wait for the current rollout before starting another or changing quorum.
+	// This must follow learner promotion: learners intentionally fail /readyz.
+	if s.sts.Status.ObservedGeneration < s.sts.Generation ||
+		s.sts.Status.AvailableReplicas < targetReplica {
+		r.reportPendingRollout(s)
+		return ctrl.Result{RequeueAfter: requeueDuration}, nil
+	}
+	// Revision counts exclude terminating Pods even when they still count
+	// towards AvailableReplicas. Check them before the first step as well.
+	p := managedPartition(s.sts)
+	status := s.sts.Status
+	if status.CurrentRevision != status.UpdateRevision {
+		if p > 0 && status.CurrentReplicas == p && status.UpdatedReplicas == targetReplica-p {
+			return ctrl.Result{RequeueAfter: requeueDuration}, setRolloutPartition(ctx, r.Client, s.sts, p-1)
+		}
+		return ctrl.Result{RequeueAfter: requeueDuration}, nil
+	}
+	if status.CurrentReplicas != targetReplica || status.UpdatedReplicas != targetReplica {
+		return ctrl.Result{RequeueAfter: requeueDuration}, nil
+	}
+	if p > 0 {
+		// A manual recovery may have restored the previous template.
+		return ctrl.Result{RequeueAfter: requeueDuration}, setRolloutPartition(ctx, r.Client, s.sts, 0)
 	}
 
 	if targetReplica == int32(s.cluster.Spec.Size) {

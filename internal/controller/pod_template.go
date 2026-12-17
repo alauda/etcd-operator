@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -13,7 +14,7 @@ import (
 	ecv1alpha1 "go.etcd.io/etcd-operator/api/v1alpha1"
 )
 
-// At stable membership, patch only the managed options and scheduling fields.
+// At stable membership, patch only the managed rollout and scheduling fields.
 // Rebuilding the whole StatefulSet would also rewrite defaulted and immutable fields.
 func reconcilePodTemplate(ctx context.Context, c client.Client, ec *ecv1alpha1.EtcdCluster, sts *appsv1.StatefulSet) error {
 	updated := sts.DeepCopy()
@@ -33,32 +34,59 @@ func reconcilePodTemplate(ctx context.Context, c client.Client, ec *ecv1alpha1.E
 	if hasTLS != (ec.Spec.TLS != nil) {
 		return fmt.Errorf("changing TLS mode on an existing etcd cluster is not supported")
 	}
+	previousPort := nativeProbePort(ec.Spec.Version, container.Args)
 	container.Args = createArgs(ec.Name, ec.Spec.EtcdOptions, hasTLS)
-	if equality.Semantic.DeepEqual(sts.Spec.Template.Spec, *podSpec) {
+	image := fmt.Sprintf("%s:%s", ec.Spec.ImageRegistry, ec.Spec.Version)
+	if nativeProbePort(ec.Spec.Version, container.Args) != 0 {
+		if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
+			return errors.New(parallelMigration)
+		}
+		applyNativeProbes(&updated.Spec, container, ec.Spec.Version)
+	} else {
+		if image != container.Image {
+			return fmt.Errorf("etcd upgrade requires native probes: use etcd >= 3.5.19 and --listen-metrics-urls=http://0.0.0.0:2381")
+		}
+		if previousPort != 0 && container.ReadinessProbe != nil && container.ReadinessProbe.HTTPGet != nil &&
+			container.ReadinessProbe.HTTPGet.Path == "/readyz" && container.ReadinessProbe.HTTPGet.Port.IntVal == previousPort {
+			container.StartupProbe, container.LivenessProbe, container.ReadinessProbe = nil, nil, nil
+		}
+	}
+	container.Image = image
+	if equality.Semantic.DeepEqual(sts.Spec, updated.Spec) {
 		return nil
 	}
-	if !hasPersistentData(sts, container) {
+	if dataBinding(&sts.Spec) == "" {
 		return fmt.Errorf("refusing to roll StatefulSet %s/%s without persistent etcd data", sts.Namespace, sts.Name)
+	}
+	if !equality.Semantic.DeepEqual(sts.Spec.Template, updated.Spec.Template) {
+		if err := startRollout(updated); err != nil {
+			return err
+		}
 	}
 	return c.Patch(ctx, updated, client.MergeFromWithOptions(sts, client.MergeFromWithOptimisticLock{}))
 }
 
-// Check the live RWO claim template or RWX volume, not a requested storage change.
-func hasPersistentData(sts *appsv1.StatefulSet, container *corev1.Container) bool {
-	for _, mount := range container.VolumeMounts {
-		if mount.MountPath != etcdDataDir {
+// Include both the RWO claim template or RWX claim and the per-member subpath.
+func dataBinding(spec *appsv1.StatefulSetSpec) string {
+	for _, c := range spec.Template.Spec.Containers {
+		if c.Name != "etcd" {
 			continue
 		}
-		for _, claim := range sts.Spec.VolumeClaimTemplates {
-			if claim.Name == mount.Name {
-				return true
+		for _, m := range c.VolumeMounts {
+			if m.MountPath != etcdDataDir {
+				continue
 			}
-		}
-		for _, volume := range sts.Spec.Template.Spec.Volumes {
-			if volume.Name == mount.Name && volume.PersistentVolumeClaim != nil {
-				return true
+			for _, claim := range spec.VolumeClaimTemplates {
+				if claim.Name == m.Name {
+					return "template:" + claim.Name + ":" + m.SubPath + ":" + m.SubPathExpr
+				}
+			}
+			for _, v := range spec.Template.Spec.Volumes {
+				if v.Name == m.Name && v.PersistentVolumeClaim != nil {
+					return "claim:" + v.PersistentVolumeClaim.ClaimName + ":" + m.SubPath + ":" + m.SubPathExpr
+				}
 			}
 		}
 	}
-	return false
+	return ""
 }

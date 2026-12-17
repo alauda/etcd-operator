@@ -9,7 +9,6 @@ import (
 	"log"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +20,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -65,13 +63,8 @@ func reconcileStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1alpha
 		return nil, err
 	}
 
-	// Wait for statefulset to be ready
-	err = waitForStatefulSetReady(ctx, logger, c, ec.Name, ec.Namespace)
-	if err != nil {
-		return nil, err
-	}
-
-	// Return latest Stateful set. (This is to ensure that we return the latest statefulset for next operation to act on)
+	// A new learner cannot pass /readyz until a later reconcile promotes it.
+	// All callers requeue after a replica change; never wait for Ready here.
 	return getStatefulSet(ctx, c, ec.Name, ec.Namespace)
 }
 
@@ -280,8 +273,12 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 	maps.Copy(podTemplateMetadata.Labels, labels)
 
 	stsSpec := appsv1.StatefulSetSpec{
-		Replicas:    &replicas,
-		ServiceName: ec.Name,
+		// /readyz requires quorum. OrderedReady would prevent restarting a
+		// second voter after all Pods are lost. Membership still changes one
+		// member at a time, independently of the rolling update strategy.
+		PodManagementPolicy: appsv1.ParallelPodManagement,
+		Replicas:            &replicas,
+		ServiceName:         ec.Name,
 		Selector: &metav1.LabelSelector{
 			MatchLabels: labels,
 		},
@@ -291,6 +288,7 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 		},
 	}
 
+	applyNativeProbes(&stsSpec, &stsSpec.Template.Spec.Containers[0], ec.Spec.Version)
 	if ec.Spec.StorageSpec != nil {
 		stsSpec.Template.Spec.Containers[0].VolumeMounts = append(stsSpec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
 			Name:        volumeName,
@@ -351,14 +349,25 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 
 	logger.Info("Now creating/updating statefulset", "name", ec.Name, "namespace", ec.Namespace, "replicas", replicas)
 	_, err := controllerutil.CreateOrPatch(ctx, c, sts, func() error {
-		// Define or update the desired spec
-		sts.ObjectMeta = metav1.ObjectMeta{
-			Name:      ec.Name,
-			Namespace: ec.Namespace,
+		if sts.ResourceVersion == "" {
+			sts.Spec = stsSpec
+		} else {
+			if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 && replicas == 1 {
+				// The CR may have changed before starting the first member.
+				if dataBinding(&sts.Spec) != dataBinding(&stsSpec) {
+					return errors.New("refusing to change etcd storage binding while restarting from zero replicas")
+				}
+				if stsSpec.Template.Spec.Containers[0].ReadinessProbe != nil && sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
+					return errors.New(parallelMigration)
+				}
+				sts.Spec.Template = stsSpec.Template
+				sts.Spec.MinReadySeconds = max(sts.Spec.MinReadySeconds, stsSpec.MinReadySeconds)
+			}
+			// Never combine membership changes with an image/template rollout.
+			// Keep the immutable fields and defaults assigned by the API server.
+			sts.Spec.Replicas = &replicas
 		}
-		sts.Spec = stsSpec
 
-		// Set ower reference
 		if err := controllerutil.SetControllerReference(ec, sts, scheme); err != nil {
 			return err
 		}
@@ -370,41 +379,6 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 	}
 
 	logger.Info("Stateful set created/updated", "name", ec.Name, "namespace", ec.Namespace, "replicas", replicas)
-	return nil
-}
-
-func waitForStatefulSetReady(ctx context.Context, logger logr.Logger, r client.Client, name, namespace string) error {
-	logger.Info("Now checking the readiness of statefulset", "name", name, "namespace", namespace)
-
-	backoff := wait.Backoff{
-		Duration: 3 * time.Second,
-		Factor:   2.0,
-		Steps:    5,
-	}
-
-	err := wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
-		// Fetch the StatefulSet
-		sts, err := getStatefulSet(ctx, r, name, namespace)
-		if err != nil {
-			return false, err
-		}
-
-		// Check if the StatefulSet is ready
-		if sts.Status.ReadyReplicas == *sts.Spec.Replicas {
-			// StatefulSet is ready
-			logger.Info("StatefulSet is ready", "name", name, "namespace", namespace)
-			return true, nil
-		}
-
-		// Log the current status
-		logger.Info("StatefulSet is not ready", "ReadyReplicas", strconv.Itoa(int(sts.Status.ReadyReplicas)), "DesiredReplicas", strconv.Itoa(int(*sts.Spec.Replicas)))
-		return false, nil
-	})
-
-	if err != nil {
-		return fmt.Errorf("StatefulSet %s/%s did not become ready: %w", namespace, name, err)
-	}
-
 	return nil
 }
 

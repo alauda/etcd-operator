@@ -86,6 +86,19 @@ func TestCreateOrPatchStatefulSetWithPodAffinity(t *testing.T) {
 	}
 }
 
+func healthyState(ec *ecv1alpha1.EtcdCluster, sts *appsv1.StatefulSet) *reconcileState {
+	state := &reconcileState{
+		cluster: ec, sts: sts,
+		memberListResp: &clientv3.MemberListResponse{Members: []*etcdserverpb.Member{{ID: 1}, {ID: 2}, {ID: 3}}},
+	}
+	for _, member := range state.memberListResp.Members {
+		state.memberHealth = append(state.memberHealth, etcdutils.EpHealth{
+			Health: true, Status: &clientv3.StatusResponse{Leader: 1, Header: &etcdserverpb.ResponseHeader{MemberId: member.ID}},
+		})
+	}
+	return state
+}
+
 func TestReconcilePodTemplateAtStableSize(t *testing.T) {
 	ctx := t.Context()
 	scheme := runtime.NewScheme()
@@ -107,17 +120,15 @@ func TestReconcilePodTemplateAtStableSize(t *testing.T) {
 	sts.Spec.VolumeClaimTemplates[0].Spec.VolumeMode = new(corev1.PersistentVolumeMode)
 	*sts.Spec.VolumeClaimTemplates[0].Spec.VolumeMode = corev1.PersistentVolumeFilesystem
 	sts.Spec.Template.Spec.Containers[0].ImagePullPolicy = corev1.PullIfNotPresent
+	// Legacy OrderedReady sets can still update options without opting into probes.
+	sts.Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
 	require.NoError(t, c.Update(ctx, sts))
+	sts.Status.AvailableReplicas = 3
+	sts.Status.CurrentReplicas = 3
+	sts.Status.UpdatedReplicas = 3
+	require.NoError(t, c.Status().Update(ctx, sts))
 	original := sts.DeepCopy()
-	state := &reconcileState{
-		cluster: ec, sts: sts,
-		memberListResp: &clientv3.MemberListResponse{Members: []*etcdserverpb.Member{{ID: 1}, {ID: 2}, {ID: 3}}},
-	}
-	for _, member := range state.memberListResp.Members {
-		state.memberHealth = append(state.memberHealth, etcdutils.EpHealth{
-			Health: true, Status: &clientv3.StatusResponse{Leader: 1, Header: &etcdserverpb.ResponseHeader{MemberId: member.ID}},
-		})
-	}
+	state := healthyState(ec, sts)
 	reconcile := func() {
 		t.Helper()
 		_, err := r.reconcileClusterState(ctx, state)
