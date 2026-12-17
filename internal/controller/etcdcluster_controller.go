@@ -280,8 +280,7 @@ func (r *EtcdClusterReconciler) reconcileClusterState(ctx context.Context, s *re
 	}
 
 	if targetReplica == int32(s.cluster.Spec.Size) {
-		logger.Info("EtcdCluster is already up-to-date")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, reconcilePodTemplate(ctx, r.Client, s.cluster, s.sts)
 	}
 
 	eps := clientEndpointsFromStatefulsets(s.sts, s.tlsConfig)

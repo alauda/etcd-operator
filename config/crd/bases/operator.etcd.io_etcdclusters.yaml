@@ -68,8 +68,8 @@ spec:
                         type: object
                     type: object
                   spec:
-                    description: Spec contains pod-level scheduling configuration
-                      for the etcd pods.
+                    description: Spec contains the scheduling-related fields to apply
+                      to the etcd pods.
                     properties:
                       affinity:
                         description: Affinity specifies the pod's scheduling constraints.

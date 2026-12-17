@@ -151,6 +151,13 @@ func createArgs(name string, etcdOptions []string, tls bool) []string {
 	return defaultArgs
 }
 
+func applyPodTemplateSpec(podTemplate *ecv1alpha1.PodTemplate, podSpec *corev1.PodSpec) {
+	podSpec.Affinity = nil
+	if podTemplate != nil && podTemplate.Spec != nil {
+		podSpec.Affinity = podTemplate.Spec.Affinity.DeepCopy()
+	}
+}
+
 func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1alpha1.EtcdCluster, c client.Client, replicas int32, scheme *runtime.Scheme) error {
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -248,6 +255,8 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 		podSpec.Volumes = certVolume
 	}
 
+	applyPodTemplateSpec(ec.Spec.PodTemplate, &podSpec)
+
 	// Prepare pod template metadata
 	podTemplateMetadata := metav1.ObjectMeta{
 		Labels:      make(map[string]string),
@@ -265,11 +274,6 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 		if len(ec.Spec.PodTemplate.Metadata.Annotations) > 0 {
 			podTemplateMetadata.Annotations = ec.Spec.PodTemplate.Metadata.Annotations
 		}
-	}
-
-	// Apply affinity from PodTemplate if provided
-	if ec.Spec.PodTemplate != nil && ec.Spec.PodTemplate.Spec != nil && ec.Spec.PodTemplate.Spec.Affinity != nil {
-		podSpec.Affinity = ec.Spec.PodTemplate.Spec.Affinity.DeepCopy()
 	}
 
 	// Apply default labels
