@@ -54,6 +54,25 @@ type EtcdClusterSpec struct {
 type PodTemplate struct {
 	// Metadata is the metadata to add to the pod.
 	Metadata *PodMetadata `json:"metadata,omitempty"`
+	// Spec contains the scheduling-related fields to apply to the etcd pods.
+	Spec *EtcdPodTemplateSpec `json:"spec,omitempty"`
+}
+
+// EtcdPodTemplateSpec contains the supported pod spec overrides for etcd pods.
+type EtcdPodTemplateSpec struct {
+	// NodeSelector is a selector which must be true for the pod to fit on a node.
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+	// Tolerations allow scheduling onto nodes with matching taints.
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+	// Affinity specifies the pod's scheduling constraints.
+	Affinity *corev1.Affinity `json:"affinity,omitempty"`
+	// TopologySpreadConstraints describes how the pods should be spread across topology domains.
+	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
+	// PriorityClassName defaults to system-cluster-critical when omitted or empty.
+	// Custom priority classes must exist before creating or updating the pod template.
+	// During rollout or scale-out, the new Pod must not be able to preempt another
+	// etcd member. To raise priority safely, use a class with preemptionPolicy: Never.
+	PriorityClassName string `json:"priorityClassName,omitempty"`
 }
 
 type PodMetadata struct {

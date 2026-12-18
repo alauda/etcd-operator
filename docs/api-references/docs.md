@@ -115,6 +115,26 @@ _Appears in:_
 
 
 
+#### EtcdPodTemplateSpec
+
+
+
+EtcdPodTemplateSpec contains the supported pod spec overrides for etcd pods.
+
+
+
+_Appears in:_
+- [PodTemplate](#podtemplate)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `nodeSelector` _object (keys:string, values:string)_ | NodeSelector is a selector which must be true for the pod to fit on a node. |  |  |
+| `tolerations` _[Toleration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#toleration-v1-core) array_ | Tolerations allow scheduling onto nodes with matching taints. |  |  |
+| `affinity` _[Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#affinity-v1-core)_ | Affinity specifies the pod's scheduling constraints. |  |  |
+| `topologySpreadConstraints` _[TopologySpreadConstraint](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#topologyspreadconstraint-v1-core) array_ | TopologySpreadConstraints describes how the pods should be spread across topology domains. |  |  |
+| `priorityClassName` _string_ | PriorityClassName defaults to system-cluster-critical when omitted or empty.<br />Custom priority classes must exist before creating or updating the pod template.<br />During rollout or scale-out, the new Pod must not be able to preempt another<br />etcd member. To raise priority safely, use a class with preemptionPolicy: Never. |  |  |
+
+
 #### PodMetadata
 
 
@@ -146,6 +166,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `metadata` _[PodMetadata](#podmetadata)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[EtcdPodTemplateSpec](#etcdpodtemplatespec)_ | Spec contains the scheduling-related fields to apply to the etcd pods. |  |  |
 
 
 #### ProviderAutoConfig

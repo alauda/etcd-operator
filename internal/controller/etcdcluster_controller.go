@@ -64,6 +64,8 @@ type reconcileState struct {
 // +kubebuilder:rbac:groups=operator.etcd.io,resources=etcdclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=operator.etcd.io,resources=etcdclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=pods,verbs=get
+// +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch;get;list;update
@@ -85,15 +87,35 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return res, err
 	}
 
+	// Guard bootstrap, membership changes and steady-state rollouts alike.
+	if err := checkEtcdVersion(state.sts, state.cluster.Spec.Version); err != nil {
+		r.reportPendingRollout(state)
+		log.FromContext(ctx).Info("Blocked etcd version change", "reason", err.Error())
+		if r.Recorder != nil {
+			r.Recorder.Event(state.cluster, corev1.EventTypeWarning, "EtcdVersionUpgradeBlocked", err.Error())
+		}
+		return ctrl.Result{}, nil
+	}
+
 	if bootstrapRes, err := r.bootstrapStatefulSet(ctx, state); err != nil || !bootstrapRes.IsZero() {
 		return bootstrapRes, err
 	}
 
 	if err = r.performHealthChecks(ctx, state); err != nil {
+		r.reportPendingRollout(state)
 		return ctrl.Result{}, err
 	}
 
 	return r.reconcileClusterState(ctx, state)
+}
+
+func (r *EtcdClusterReconciler) reportPendingRollout(s *reconcileState) {
+	if r.Recorder == nil || s.sts == nil || s.sts.Status.CurrentRevision == "" ||
+		s.sts.Status.CurrentRevision == s.sts.Status.UpdateRevision {
+		return
+	}
+	r.Recorder.Event(s.cluster, corev1.EventTypeNormal, "EtcdRolloutPending",
+		"If stalled, verify quorum and pause automatic rolling updates before any manual template change. Changing a live rollout can delete another healthy voter. Recover only the failed member, preserve PVCs and verify cluster health before resuming. Never force a downgrade.")
 }
 
 // fetchAndValidateState retrieves the EtcdCluster and its StatefulSet and ensures
@@ -184,6 +206,12 @@ func (r *EtcdClusterReconciler) bootstrapStatefulSet(ctx context.Context, s *rec
 			return ctrl.Result{}, err
 		}
 		requeue = true
+	default:
+		// An unscheduled first member or learner cannot pass endpoint checks.
+		requeue, err = repairPendingScheduling(ctx, r.Client, s.cluster, s.sts)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err = createHeadlessServiceIfNotExist(ctx, logger, r.Client, s.cluster, r.Scheme); err != nil {
@@ -227,6 +255,9 @@ func (r *EtcdClusterReconciler) reconcileClusterState(ctx context.Context, s *re
 	if int(targetReplica) != memberCnt {
 		logger.Info("The expected number of replicas doesn't match the number of etcd members in the cluster", "targetReplica", targetReplica, "memberCnt", memberCnt)
 		if int(targetReplica) < memberCnt {
+			if err := checkMemberPriority(ctx, r.Client, s.sts, targetReplica); err != nil {
+				return ctrl.Result{}, err
+			}
 			logger.Info("An etcd member was added into the cluster, but the StatefulSet hasn't scaled out yet")
 			newReplicaCount := targetReplica + 1
 			logger.Info("Increasing StatefulSet replicas to match the etcd cluster member count", "oldReplicaCount", targetReplica, "newReplicaCount", newReplicaCount)
@@ -271,6 +302,7 @@ func (r *EtcdClusterReconciler) reconcileClusterState(ctx context.Context, s *re
 					// The member is not promoted yet, so we error out and requeue via the caller.
 					return ctrl.Result{}, err
 				}
+				return ctrl.Result{RequeueAfter: requeueDuration}, nil
 			} else {
 				// Learner is not yet ready. We can't add another learner or proceed further until this one is promoted.
 				logger.Info("The learner member isn't ready to be promoted yet", "learnerID", learner)
@@ -279,9 +311,19 @@ func (r *EtcdClusterReconciler) reconcileClusterState(ctx context.Context, s *re
 		}
 	}
 
+	// Wait for the current rollout before starting another or changing quorum.
+	// This must follow learner promotion: learners intentionally fail /readyz.
+	if s.sts.Status.ObservedGeneration < s.sts.Generation ||
+		s.sts.Status.AvailableReplicas < targetReplica {
+		r.reportPendingRollout(s)
+		return ctrl.Result{RequeueAfter: requeueDuration}, nil
+	}
+	if wait, err := waitForRollout(ctx, r.Client, s.sts, s.cluster); wait || err != nil {
+		return ctrl.Result{RequeueAfter: requeueDuration}, err
+	}
+
 	if targetReplica == int32(s.cluster.Spec.Size) {
-		logger.Info("EtcdCluster is already up-to-date")
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, reconcilePodTemplate(ctx, r.Client, s.cluster, s.sts)
 	}
 
 	eps := clientEndpointsFromStatefulsets(s.sts, s.tlsConfig)
@@ -289,7 +331,19 @@ func (r *EtcdClusterReconciler) reconcileClusterState(ctx context.Context, s *re
 	// If there are no learners left, we can proceed to scale the cluster towards the desired size.
 	// When there are no members to add, the controller will requeue above and this block won't execute.
 	if targetReplica < int32(s.cluster.Spec.Size) {
-		// scale out
+		// Stage the new rules for learners without restarting any of the
+		// first two voters. With three voters a normal rolling update is safe.
+		if updated := schedulingUpdate(s.cluster, s.sts); updated != nil {
+			partition := targetReplica - 1
+			stage := targetReplica < 3 && s.cluster.Spec.Size >= 3
+			if stage {
+				partition = targetReplica
+			}
+			return ctrl.Result{RequeueAfter: requeueDuration}, patchPodTemplate(ctx, r.Client, s.sts, updated, partition, stage)
+		}
+		if err := checkMemberPriority(ctx, r.Client, s.sts, targetReplica); err != nil {
+			return ctrl.Result{}, err
+		}
 		_, peerURL := peerEndpointForOrdinalIndex(s.cluster, int(targetReplica))
 		targetReplica++
 		logger.Info("[Scale out] adding a new learner member to etcd cluster", "peerURLs", peerURL)

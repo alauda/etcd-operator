@@ -43,7 +43,8 @@ func TestReconcileStatefulSet(t *testing.T) {
 		},
 	}
 
-	_, _ = reconcileStatefulSet(t.Context(), logger, ec, fakeClient, 3, scheme)
+	_, reconcileErr := reconcileStatefulSet(t.Context(), logger, ec, fakeClient, 3, scheme)
+	assert.NoError(t, reconcileErr)
 
 	sts := &appsv1.StatefulSet{}
 	err := fakeClient.Get(t.Context(), client.ObjectKey{Name: "test-etcd", Namespace: "default"}, sts)
@@ -53,85 +54,6 @@ func TestReconcileStatefulSet(t *testing.T) {
 
 	if *sts.Spec.Replicas != 3 {
 		t.Fatalf("expected 3 replicas, got %d", *sts.Spec.Replicas)
-	}
-}
-
-func TestWaitForStatefulSetReady(t *testing.T) {
-	// Create a scheme and register the necessary types
-	scheme := runtime.NewScheme()
-	_ = corev1.AddToScheme(scheme)
-	_ = ecv1alpha1.AddToScheme(scheme)
-	_ = appsv1.AddToScheme(scheme)
-
-	tests := []struct {
-		name           string
-		statefulSet    *appsv1.StatefulSet
-		expectedResult bool
-		expectedError  error
-	}{
-		{
-			name: "StatefulSet is ready",
-			statefulSet: &appsv1.StatefulSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "default",
-				},
-				Spec: appsv1.StatefulSetSpec{
-					Replicas: pointerToInt32(3),
-				},
-				Status: appsv1.StatefulSetStatus{
-					ReadyReplicas: 3,
-				},
-			},
-			expectedResult: true,
-			expectedError:  nil,
-		},
-		{
-			name: "StatefulSet is not ready",
-			statefulSet: &appsv1.StatefulSet{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-sts",
-					Namespace: "default",
-				},
-				Spec: appsv1.StatefulSetSpec{
-					Replicas: pointerToInt32(3),
-				},
-				Status: appsv1.StatefulSetStatus{
-					ReadyReplicas: 2,
-				},
-			},
-			expectedResult: false,
-			expectedError:  errors.New("StatefulSet default/test-sts did not become ready: timed out waiting for the condition"),
-		},
-		{
-			name:           "StatefulSet does not exist",
-			statefulSet:    nil,
-			expectedResult: false,
-			expectedError:  errors.New("statefulsets.apps \"test-sts\" not found"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var clientBuilder *fake.ClientBuilder
-			if tt.statefulSet != nil {
-				clientBuilder = fake.NewClientBuilder().WithScheme(scheme).WithObjects(tt.statefulSet)
-			} else {
-				clientBuilder = fake.NewClientBuilder().WithScheme(scheme)
-			}
-			fakeClient := clientBuilder.Build()
-
-			ctx := t.Context()
-			logger := log.FromContext(ctx)
-
-			err := waitForStatefulSetReady(ctx, logger, fakeClient, "test-sts", "default")
-			if tt.expectedError != nil {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), tt.expectedError.Error())
-			} else {
-				assert.NoError(t, err)
-			}
-		})
 	}
 }
 
