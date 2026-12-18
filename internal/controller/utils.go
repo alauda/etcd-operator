@@ -32,8 +32,9 @@ import (
 )
 
 const (
-	etcdDataDir = "/var/lib/etcd"
-	volumeName  = "etcd-data"
+	etcdDataDir                  = "/var/lib/etcd"
+	volumeName                   = "etcd-data"
+	defaultEtcdPriorityClassName = "system-cluster-critical"
 )
 
 type etcdClusterState string
@@ -145,9 +146,18 @@ func createArgs(name string, etcdOptions []string, tls bool) []string {
 }
 
 func applyPodTemplateSpec(podTemplate *ecv1alpha1.PodTemplate, podSpec *corev1.PodSpec) {
-	podSpec.Affinity = nil
+	// Apply the same defaults on creation and when overrides are removed.
+	var spec ecv1alpha1.EtcdPodTemplateSpec
 	if podTemplate != nil && podTemplate.Spec != nil {
-		podSpec.Affinity = podTemplate.Spec.Affinity.DeepCopy()
+		podTemplate.Spec.DeepCopyInto(&spec)
+	}
+	podSpec.NodeSelector = spec.NodeSelector
+	podSpec.Tolerations = spec.Tolerations
+	podSpec.Affinity = spec.Affinity
+	podSpec.TopologySpreadConstraints = spec.TopologySpreadConstraints
+	podSpec.PriorityClassName = spec.PriorityClassName
+	if podSpec.PriorityClassName == "" {
+		podSpec.PriorityClassName = defaultEtcdPriorityClassName
 	}
 }
 
@@ -349,10 +359,16 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 
 	logger.Info("Now creating/updating statefulset", "name", ec.Name, "namespace", ec.Namespace, "replicas", replicas)
 	_, err := controllerutil.CreateOrPatch(ctx, c, sts, func() error {
+		starting := sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 && replicas == 1
+		if sts.ResourceVersion == "" || starting {
+			if err := checkPriorityClass(ctx, c, stsSpec.Template.Spec.PriorityClassName); err != nil {
+				return err
+			}
+		}
 		if sts.ResourceVersion == "" {
 			sts.Spec = stsSpec
 		} else {
-			if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 && replicas == 1 {
+			if starting {
 				// The CR may have changed before starting the first member.
 				if dataBinding(&sts.Spec) != dataBinding(&stsSpec) {
 					return errors.New("refusing to change etcd storage binding while restarting from zero replicas")

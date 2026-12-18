@@ -8,11 +8,24 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	ecv1alpha1 "go.etcd.io/etcd-operator/api/v1alpha1"
 )
+
+// Kubernetes resolves the class at Pod admission, after a rolling update
+// may already have deleted a voter. Check overrides before writing the template.
+func checkPriorityClass(ctx context.Context, r client.Reader, name string) error {
+	if name == defaultEtcdPriorityClassName {
+		return nil
+	}
+	if err := r.Get(ctx, client.ObjectKey{Name: name}, &schedulingv1.PriorityClass{}); err != nil {
+		return fmt.Errorf("cannot verify etcd PriorityClass %q: %w", name, err)
+	}
+	return nil
+}
 
 // At stable membership, patch only the managed rollout and scheduling fields.
 // Rebuilding the whole StatefulSet would also rewrite defaulted and immutable fields.
@@ -59,6 +72,9 @@ func reconcilePodTemplate(ctx context.Context, c client.Client, ec *ecv1alpha1.E
 		return fmt.Errorf("refusing to roll StatefulSet %s/%s without persistent etcd data", sts.Namespace, sts.Name)
 	}
 	if !equality.Semantic.DeepEqual(sts.Spec.Template, updated.Spec.Template) {
+		if err := checkPriorityClass(ctx, c, podSpec.PriorityClassName); err != nil {
+			return err
+		}
 		if err := startRollout(updated); err != nil {
 			return err
 		}
