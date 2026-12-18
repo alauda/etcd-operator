@@ -22,6 +22,7 @@ import (
 	"os"
 
 	certv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -125,8 +126,10 @@ func main() {
 	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
-		// PriorityClass preflight only needs a fresh GET, not a cluster-wide watch.
-		Client:                 client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&schedulingv1.PriorityClass{}}}},
+		// Scheduling preflight needs fresh GETs, not cluster-wide watches.
+		Client: client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{
+			&schedulingv1.PriorityClass{}, &corev1.Pod{},
+		}}},
 		Scheme:                 scheme,
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,

@@ -4,23 +4,28 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/version"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	ecv1alpha1 "go.etcd.io/etcd-operator/api/v1alpha1"
 )
 
 const parallelMigration = "native readiness requires Parallel podManagementPolicy; migrate the immutable StatefulSet policy while preserving Pods and PVCs before enabling probes"
 
 const rolloutPartition = "operator.etcd.io/rollout-partition"
+const stagedScheduling = "operator.etcd.io/staged-scheduling"
 
 // With Parallel management, StatefulSet may replace a higher ordinal even
 // when a lower one is unavailable. Allow only one new ordinal per health check.
-func startRollout(sts *appsv1.StatefulSet) error {
+func startRollout(sts *appsv1.StatefulSet, p int32, staging bool) error {
 	strategy := &sts.Spec.UpdateStrategy
 	if strategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
 		return nil // manual replacement
@@ -32,23 +37,32 @@ func startRollout(sts *appsv1.StatefulSet) error {
 			return fmt.Errorf("unsafe etcd rolling update: maxUnavailable %s must allow at most one Pod", ru.MaxUnavailable)
 		}
 	}
-	if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement || *sts.Spec.Replicas < 2 {
+	if sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement || p == 0 {
 		return nil
 	}
 	if ru == nil {
 		ru = &appsv1.RollingUpdateStatefulSetStrategy{}
 		strategy.RollingUpdate = ru
 	}
-	if ru.Partition != nil && *ru.Partition != 0 {
+	// Only a managed step may be retried or raised to the last ordinal.
+	// Never take over a manual partition.
+	if ru.Partition != nil && *ru.Partition != 0 && managedPartition(sts) != p &&
+		!(staging && managedPartition(sts) > 0 && p > managedPartition(sts)) {
 		return fmt.Errorf("cannot start etcd rollout with an existing nonzero partition")
 	}
-	p := *sts.Spec.Replicas - 1
 	ru.Partition = &p
 	if sts.Annotations == nil {
 		sts.Annotations = make(map[string]string)
 	}
 	sts.Annotations[rolloutPartition] = strconv.Itoa(int(p))
+	if staging {
+		sts.Annotations[stagedScheduling] = "true"
+	}
 	return nil
+}
+
+func isStaging(sts *appsv1.StatefulSet) bool {
+	return managedPartition(sts) > 0 && sts.Annotations[stagedScheduling] == "true"
 }
 
 func managedPartition(sts *appsv1.StatefulSet) int32 {
@@ -64,11 +78,68 @@ func setRolloutPartition(ctx context.Context, c client.Client, sts *appsv1.State
 	next := sts.DeepCopy()
 	next.Spec.UpdateStrategy.RollingUpdate.Partition = &p
 	if p == 0 {
+		delete(next.Annotations, stagedScheduling)
 		delete(next.Annotations, rolloutPartition)
 	} else {
 		next.Annotations[rolloutPartition] = strconv.Itoa(int(p))
 	}
 	return c.Patch(ctx, next, client.MergeFromWithOptions(sts, client.MergeFromWithOptimisticLock{}))
+}
+
+// Called after learner promotion, endpoint health and minReadySeconds checks.
+// Counts exclude terminating Pods even when they still count as available.
+func waitForRollout(ctx context.Context, c client.Client, sts *appsv1.StatefulSet, ec *ecv1alpha1.EtcdCluster) (bool, error) {
+	n, p, status := *sts.Spec.Replicas, managedPartition(sts), sts.Status
+	if status.CurrentRevision == status.UpdateRevision && status.CurrentReplicas == n && status.UpdatedReplicas == n {
+		if p > 0 {
+			// A manual recovery may have restored the previous template.
+			return true, setRolloutPartition(ctx, c, sts, 0)
+		}
+		return false, nil
+	}
+	if p == 0 {
+		return true, nil
+	}
+	if status.CurrentRevision == status.UpdateRevision || status.CurrentReplicas != p || status.UpdatedReplicas != n-p {
+		if !isStaging(sts) {
+			return true, nil
+		}
+		if ready, err := stagedPodsReady(ctx, c, sts); !ready || err != nil {
+			return true, err
+		}
+	}
+	if isStaging(sts) && n < 3 && ec.Spec.Size >= 3 {
+		return false, nil // Grow to quorum-safe size before releasing any voter.
+	}
+	// The CR may have changed during this step. Only once every member
+	// is healthy can we restart from the highest ordinal on the new rules.
+	if updated := schedulingUpdate(ec, sts); updated != nil {
+		return true, patchPodTemplate(ctx, c, sts, updated, n-1, true)
+	}
+	if err := checkMemberPriority(ctx, c, sts, p-1); err != nil {
+		return true, err
+	}
+	return true, setRolloutPartition(ctx, c, sts, p-1)
+}
+
+// A corrected selector can leave old voters on distinct
+// revisions. Counts alone cannot distinguish that from terminating Pods.
+func stagedPodsReady(ctx context.Context, c client.Reader, sts *appsv1.StatefulSet) (bool, error) {
+	for i := int32(0); i < *sts.Spec.Replicas; i++ {
+		pod := &corev1.Pod{}
+		key := client.ObjectKey{Namespace: sts.Namespace, Name: fmt.Sprintf("%s-%d", sts.Name, i)}
+		if err := c.Get(ctx, key, pod); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		ready := slices.ContainsFunc(pod.Status.Conditions, func(cond corev1.PodCondition) bool {
+			return cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue
+		})
+		if !ready || !metav1.IsControlledBy(pod, sts) || pod.DeletionTimestamp != nil ||
+			(i >= managedPartition(sts) && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // Use the upstream version for upgrade boundaries: ACP appends a build suffix

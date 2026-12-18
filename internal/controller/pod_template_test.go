@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -126,6 +127,14 @@ func TestSchedulingAcrossVersionUpgrade(t *testing.T) {
 	}
 	before := read()
 	t.Cleanup(func() { require.NoError(t, k8sClient.Delete(context.Background(), before)) })
+	for i := 0; i < 2; i++ {
+		member := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("%s-%d", before.Name, i), Namespace: before.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(before, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+		}, Spec: corev1.PodSpec{PriorityClassName: pc.Name, Containers: []corev1.Container{{Name: "etcd", Image: "etcd:test"}}}}
+		require.NoError(t, k8sClient.Create(ctx, member))
+		t.Cleanup(func() { require.NoError(t, k8sClient.Delete(context.Background(), member)) })
+	}
 	pod := before.Spec.Template.Spec
 	require.Equal(t, map[string]string{"cpaas.io/hcp-management-node": "true"}, pod.NodeSelector)
 	require.Equal(t, []corev1.Toleration{{Key: "hcp", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoSchedule}}, pod.Tolerations)
@@ -164,10 +173,11 @@ func healthyState(ec *ecv1alpha1.EtcdCluster, sts *appsv1.StatefulSet) *reconcil
 func TestReconcilePodTemplateAtStableSize(t *testing.T) {
 	ctx := t.Context()
 	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, schedulingv1.AddToScheme(scheme))
 	require.NoError(t, ecv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(systemPriorityClass()).Build()
 	require.NoError(t, c.Create(ctx, &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "hcp-critical"}}))
 	r := &EtcdClusterReconciler{Client: c, Scheme: scheme}
 	ec := &ecv1alpha1.EtcdCluster{
@@ -192,6 +202,7 @@ func TestReconcilePodTemplateAtStableSize(t *testing.T) {
 	sts.Status.UpdatedReplicas = 3
 	require.NoError(t, c.Status().Update(ctx, sts))
 	original := sts.DeepCopy()
+	createVoters(t, c, sts, 0, 3)
 	require.Equal(t, "system-cluster-critical", original.Spec.Template.Spec.PriorityClassName)
 	state := healthyState(ec, sts)
 	reconcile := func() {

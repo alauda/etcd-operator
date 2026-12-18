@@ -2,12 +2,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,6 +30,7 @@ func rolloutFixture(t *testing.T, tag string, options ...string) (*EtcdClusterRe
 	scheme := runtime.NewScheme()
 	require.NoError(t, appsv1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, schedulingv1.AddToScheme(scheme))
 	require.NoError(t, ecv1alpha1.AddToScheme(scheme))
 	ec := &ecv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "etcd", Namespace: "hcp-test", UID: "1"},
@@ -37,8 +40,25 @@ func rolloutFixture(t *testing.T, tag string, options ...string) (*EtcdClusterRe
 			StorageSpec: &ecv1alpha1.StorageSpec{VolumeSizeRequest: resource.MustParse("20Gi")},
 		},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ec).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ec, systemPriorityClass()).Build()
 	return &EtcdClusterReconciler{Client: c, Scheme: scheme, Recorder: record.NewFakeRecorder(5)}, ec
+}
+
+func systemPriorityClass() *schedulingv1.PriorityClass {
+	return &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: defaultEtcdPriorityClassName}, Value: 2000000000}
+}
+
+func createVoters(t *testing.T, c client.Client, sts *appsv1.StatefulSet, from, to int32) {
+	t.Helper()
+	pc := &schedulingv1.PriorityClass{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: sts.Spec.Template.Spec.PriorityClassName}, pc))
+	for i := from; i < to; i++ {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("%s-%d", sts.Name, i), Namespace: sts.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+		}, Spec: corev1.PodSpec{PriorityClassName: pc.Name, Priority: &pc.Value, NodeName: fmt.Sprintf("node-%d", i)}}
+		require.NoError(t, c.Create(t.Context(), pod))
+	}
 }
 
 func TestNativeProbes(t *testing.T) {
@@ -97,6 +117,7 @@ func TestStableVersionRollout(t *testing.T) {
 		return sts
 	}
 	sts := read()
+	createVoters(t, r.Client, sts, 0, 3)
 	ec.Spec.Version = "v3.6.13-acp.6"
 	require.ErrorContains(t, reconcilePodTemplate(ctx, r.Client, ec, sts), "metrics")
 	ec.Spec.EtcdOptions = []string{metricsOption}
@@ -151,6 +172,7 @@ func TestRolloutBudget(t *testing.T) {
 			sts := &appsv1.StatefulSet{}
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(ec), sts))
 			sts.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{MaxUnavailable: &value}
+			createVoters(t, r.Client, sts, 0, 3)
 			require.NoError(t, r.Update(ctx, sts))
 			ec.Spec.Version = "v3.6.14"
 			err := reconcilePodTemplate(ctx, r.Client, ec, sts)
@@ -188,6 +210,7 @@ func TestRolloutOneVoterAtATime(t *testing.T) {
 		return sts
 	}
 	ec.Spec.Version = "v3.6.14"
+	createVoters(t, r.Client, read(), 0, 3)
 	require.NoError(t, reconcilePodTemplate(ctx, r.Client, ec, read()))
 	sts := read()
 	require.NotNil(t, sts.Spec.UpdateStrategy.RollingUpdate)
@@ -305,8 +328,282 @@ func TestFailedRolloutWarning(t *testing.T) {
 	case event := <-r.Recorder.(*record.FakeRecorder).Events:
 		require.Contains(t, event, "EtcdRolloutPending")
 		require.Contains(t, event, "quorum")
+		require.Contains(t, event, "pause automatic rolling updates")
+		require.NotContains(t, event, "correct the CR and StatefulSet template")
 	default:
 		t.Fatal("missing rollout guidance")
+	}
+}
+
+func TestPriorityClassCannotPreemptVoters(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	low := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "low"}, Value: 10}
+	require.NoError(t, r.Create(ctx, low))
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{PriorityClassName: low.Name}}
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	sts := &appsv1.StatefulSet{}
+	key := client.ObjectKeyFromObject(ec)
+	require.NoError(t, r.Get(ctx, key, sts))
+	sts.UID = "set"
+	require.NoError(t, r.Update(ctx, sts))
+	createVoters(t, r.Client, sts, 0, 2)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: ec.Name + "-2", Namespace: ec.Namespace,
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+	}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+	require.NoError(t, r.Create(ctx, pod))
+	sts.Status.AvailableReplicas = 2
+	ec.Spec.PodTemplate = nil // Restoring the default could evict a voter.
+	_, err := repairPendingScheduling(ctx, r.Client, ec, sts)
+	require.ErrorContains(t, err, "preempt")
+	require.ErrorContains(t, reconcilePodTemplate(ctx, r.Client, ec, sts), "preempt")
+	unchanged := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, key, unchanged))
+	require.Equal(t, sts.ResourceVersion, unchanged.ResourceVersion)
+	// A higher non-preempting class can safely be applied.
+	never := corev1.PreemptNever
+	safe := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "safe"}, Value: 20, PreemptionPolicy: &never}
+	require.NoError(t, r.Create(ctx, safe))
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{PriorityClassName: safe.Name}}
+	repaired, err := repairPendingScheduling(ctx, r.Client, ec, sts)
+	require.NoError(t, err)
+	require.True(t, repaired)
+}
+
+func TestPriorityClassBetweenSteps(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	pc := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "hcp-critical"}}
+	require.NoError(t, r.Create(ctx, pc))
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{PriorityClassName: pc.Name}}
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	key := client.ObjectKeyFromObject(ec)
+	sts := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, key, sts))
+	createVoters(t, r.Client, sts, 0, 3)
+	ec.Spec.Version = "v3.6.14"
+	require.NoError(t, reconcilePodTemplate(ctx, r.Client, ec, sts))
+	require.NoError(t, r.Get(ctx, key, sts))
+	sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", AvailableReplicas: 3, CurrentReplicas: 2, UpdatedReplicas: 1}
+	require.NoError(t, r.Status().Update(ctx, sts))
+	require.NoError(t, r.Delete(ctx, pc))
+	_, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.ErrorContains(t, err, pc.Name)
+	require.NoError(t, r.Get(ctx, key, sts))
+	require.Equal(t, int32(2), managedPartition(sts))
+	// Recreating the same class at a higher value must not bypass preflight.
+	higher := pc.DeepCopy()
+	higher.ResourceVersion = ""
+	higher.Value++
+	require.NoError(t, r.Create(ctx, higher))
+	_, err = r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.ErrorContains(t, err, "preempt")
+	require.NoError(t, r.Get(ctx, key, sts))
+	require.Equal(t, int32(2), managedPartition(sts))
+	require.NoError(t, r.Delete(ctx, higher))
+	pc.ResourceVersion = ""
+	require.NoError(t, r.Create(ctx, pc))
+	_, err = r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, sts))
+	require.Equal(t, int32(1), managedPartition(sts))
+}
+
+func TestSchedulingBeforeScaleOut(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{NodeSelector: map[string]string{"pool": "small"}}}
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	sts := &appsv1.StatefulSet{}
+	key := client.ObjectKeyFromObject(ec)
+	require.NoError(t, r.Get(ctx, key, sts))
+	createVoters(t, r.Client, sts, 0, 3)
+	sts.Status = appsv1.StatefulSetStatus{AvailableReplicas: 3, CurrentReplicas: 3, UpdatedReplicas: 3}
+	ec.Spec.PodTemplate = nil
+	ec.Spec.Size = 5
+	ec.Spec.Version = "v3.6.14"
+	res, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.NoError(t, err)
+	require.NotZero(t, res.RequeueAfter)
+	require.NoError(t, r.Get(ctx, key, sts))
+	require.Nil(t, sts.Spec.Template.Spec.NodeSelector)
+	require.Equal(t, int32(3), *sts.Spec.Replicas)
+	require.Equal(t, int32(2), managedPartition(sts))
+	require.Contains(t, sts.Spec.Template.Spec.Containers[0].Image, "v3.6.13-acp.6")
+}
+
+func TestProtectVotersWhileGrowingToThree(t *testing.T) {
+	for _, n := range []int32{1, 2} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			ctx := t.Context()
+			r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+			require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, n, r.Scheme))
+			sts := &appsv1.StatefulSet{}
+			key := client.ObjectKeyFromObject(ec)
+			require.NoError(t, r.Get(ctx, key, sts))
+			createVoters(t, r.Client, sts, 0, n)
+			sts.Status = appsv1.StatefulSetStatus{AvailableReplicas: n, CurrentReplicas: n, UpdatedReplicas: n}
+			state := healthyState(ec, sts)
+			state.memberHealth = state.memberHealth[:n]
+			state.memberListResp.Members = state.memberListResp.Members[:n]
+			ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{NodeSelector: map[string]string{"pool": "expanded"}}}
+			_, err := r.reconcileClusterState(ctx, state)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, sts))
+			require.Equal(t, n, managedPartition(sts), "do not roll an existing voter before the third is available")
+			require.Equal(t, "expanded", sts.Spec.Template.Spec.NodeSelector["pool"])
+			sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "old", UpdateRevision: "new", CurrentReplicas: n, AvailableReplicas: n}
+			wait, err := waitForRollout(ctx, r.Client, sts, ec)
+			require.NoError(t, err)
+			require.False(t, wait, "allow a learner on the new revision without replacing a voter")
+		})
+	}
+}
+
+func TestCorrectPendingScheduling(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		replicas  int32
+		node      string
+		partition int32
+		repair    bool
+	}{
+		{"bootstrap", 1, "", 0, true},
+		{"second member", 2, "", 0, true},
+		{"learner", 3, "", 0, true},
+		{"retry first step", 3, "", 2, true},
+		{"advanced rollout", 3, "", 1, false},
+		{"already bound", 3, "node-a", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+			ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{NodeSelector: map[string]string{"pool": "wrong"}}}
+			require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, tc.replicas, r.Scheme))
+			key := client.ObjectKeyFromObject(ec)
+			sts := &appsv1.StatefulSet{}
+			require.NoError(t, r.Get(ctx, key, sts))
+			sts.UID = "set"
+			if tc.partition > 0 {
+				sts.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: &tc.partition}
+				sts.Annotations = map[string]string{rolloutPartition: fmt.Sprint(tc.partition)}
+			}
+			require.NoError(t, r.Update(ctx, sts))
+			if tc.partition > 0 {
+				sts.Status.CurrentRevision, sts.Status.UpdateRevision = "old", "new"
+			}
+			sts.Status.AvailableReplicas = tc.replicas - 1
+			createVoters(t, r.Client, sts, 0, tc.replicas-1)
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("%s-%d", ec.Name, tc.replicas-1), Namespace: ec.Namespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+			}, Spec: corev1.PodSpec{NodeName: tc.node, Priority: &systemPriorityClass().Value}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+			require.NoError(t, r.Create(ctx, pod))
+			ec.Spec.PodTemplate = nil
+			ec.Spec.Version = "v3.6.14"
+			res, err := r.bootstrapStatefulSet(ctx, &reconcileState{cluster: ec, sts: sts})
+			require.NoError(t, err)
+			current := &appsv1.StatefulSet{}
+			require.NoError(t, r.Get(ctx, key, current))
+			if !tc.repair {
+				require.Equal(t, sts.ResourceVersion, current.ResourceVersion)
+				return
+			}
+			require.NotZero(t, res.RequeueAfter)
+			require.Nil(t, current.Spec.Template.Spec.NodeSelector)
+			require.Equal(t, tc.replicas-1, managedPartition(current))
+			require.Equal(t, sts.Spec.Template.Spec.Containers, current.Spec.Template.Spec.Containers)
+			require.Equal(t, sts.Spec.VolumeClaimTemplates, current.Spec.VolumeClaimTemplates)
+			if tc.replicas == 2 {
+				// After -1 is promoted, the next operation must be adding -2,
+				// not deleting -0 while both votes are required.
+				current.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", AvailableReplicas: 2, CurrentReplicas: 1, UpdatedReplicas: 1}
+				wait, err := waitForRollout(ctx, r.Client, current, ec)
+				require.NoError(t, err)
+				require.False(t, wait)
+				require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+				require.NoError(t, r.Get(ctx, key, current))
+				require.Equal(t, int32(1), managedPartition(current))
+				createVoters(t, r.Client, current, 2, 3)
+				current.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", AvailableReplicas: 2, CurrentReplicas: 1, UpdatedReplicas: 2}
+				_, err = r.reconcileClusterState(ctx, healthyState(ec, current))
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, key, current))
+				require.Equal(t, int32(1), managedPartition(current))
+				current.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", AvailableReplicas: 3, CurrentReplicas: 1, UpdatedReplicas: 2}
+				_, err = r.reconcileClusterState(ctx, healthyState(ec, current))
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, key, current))
+				require.Zero(t, managedPartition(current))
+				require.False(t, isStaging(current))
+			}
+		})
+	}
+}
+
+func TestPriorityClassBeforeScaleOut(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	pc := &schedulingv1.PriorityClass{ObjectMeta: metav1.ObjectMeta{Name: "hcp-critical"}}
+	require.NoError(t, r.Create(ctx, pc))
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{PriorityClassName: pc.Name}}
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	sts := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(ec), sts))
+	sts.Status = appsv1.StatefulSetStatus{AvailableReplicas: 3, CurrentReplicas: 3, UpdatedReplicas: 3}
+	require.NoError(t, r.Delete(ctx, pc))
+	ec.Spec.Size = 5
+	_, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.ErrorContains(t, err, pc.Name)
+}
+
+func TestRefreshStagedSchedulingBeforeReleasingVoters(t *testing.T) {
+	for _, tc := range []struct {
+		p       int32
+		staging bool
+	}{{1, true}, {2, true}, {1, false}, {2, false}} {
+		t.Run(fmt.Sprintf("p=%d/staged=%t", tc.p, tc.staging), func(t *testing.T) {
+			p := tc.p
+			ctx := t.Context()
+			r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+			ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{NodeSelector: map[string]string{"pool": "new-nodes-only"}}}
+			require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+			key := client.ObjectKeyFromObject(ec)
+			sts := &appsv1.StatefulSet{}
+			require.NoError(t, r.Get(ctx, key, sts))
+			sts.UID = "set"
+			require.NoError(t, startRollout(sts, p, tc.staging))
+			require.NoError(t, r.Update(ctx, sts))
+			createVoters(t, r.Client, sts, 0, 3)
+			sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", CurrentReplicas: p, UpdatedReplicas: 3 - p, AvailableReplicas: 3}
+			// The selector was corrected while -2 was joining. Do not release
+			// -0 or -1 with a template that cannot use their original nodes.
+			ec.Spec.PodTemplate = nil
+			ec.Spec.Version = "v3.6.14"
+			_, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, sts))
+			require.Equal(t, int32(2), managedPartition(sts))
+			require.True(t, isStaging(sts))
+			require.Nil(t, sts.Spec.Template.Spec.NodeSelector)
+			require.Contains(t, sts.Spec.Template.Spec.Containers[0].Image, "v3.6.13-acp.6")
+			// With A/B/C, only two of the three Pods are represented in
+			// CurrentReplicas + UpdatedReplicas. Verify each before continuing.
+			sts.Status = appsv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "c", CurrentReplicas: 1, UpdatedReplicas: 1, AvailableReplicas: 3}
+			for i, rev := range []string{"a", "b", "c"} {
+				pod := &corev1.Pod{}
+				require.NoError(t, r.Get(ctx, client.ObjectKey{Name: fmt.Sprintf("%s-%d", ec.Name, i), Namespace: ec.Namespace}, pod))
+				pod.Labels = map[string]string{appsv1.ControllerRevisionHashLabelKey: rev}
+				require.NoError(t, r.Update(ctx, pod))
+				pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+				require.NoError(t, r.Status().Update(ctx, pod))
+			}
+			_, err = r.reconcileClusterState(ctx, healthyState(ec, sts))
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, sts))
+			require.Equal(t, int32(1), managedPartition(sts))
+		})
 	}
 }
 

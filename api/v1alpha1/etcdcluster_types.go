@@ -70,6 +70,8 @@ type EtcdPodTemplateSpec struct {
 	TopologySpreadConstraints []corev1.TopologySpreadConstraint `json:"topologySpreadConstraints,omitempty"`
 	// PriorityClassName defaults to system-cluster-critical when omitted or empty.
 	// Custom priority classes must exist before creating or updating the pod template.
+	// During rollout or scale-out, the new Pod must not be able to preempt another
+	// etcd member. To raise priority safely, use a class with preemptionPolicy: Never.
 	PriorityClassName string `json:"priorityClassName,omitempty"`
 }
 
