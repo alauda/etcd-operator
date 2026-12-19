@@ -114,6 +114,7 @@ func reconcilePodTemplate(ctx context.Context, c client.Client, ec *ecv1alpha1.E
 		return fmt.Errorf("StatefulSet %s/%s has no etcd container", sts.Namespace, sts.Name)
 	}
 	container := &podSpec.Containers[i]
+	applyEtcdResources(ec.Spec.Resources, container)
 	// Do not switch protocols without also reconciling certificate mounts.
 	hasTLS := slices.ContainsFunc(container.VolumeMounts, func(mount corev1.VolumeMount) bool {
 		return mount.Name == "server-secret"

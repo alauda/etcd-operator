@@ -237,16 +237,16 @@ func applyNativeProbes(spec *appsv1.StatefulSetSpec, c *corev1.Container, tag st
 	if port == 0 {
 		return
 	}
-	probe := func(path string, period, failures int32) *corev1.Probe {
+	probe := func(path string, period, timeout, failures int32) *corev1.Probe {
 		return &corev1.Probe{
 			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 				Scheme: corev1.URISchemeHTTP, Path: path, Port: intstr.FromInt32(port),
 			}},
-			PeriodSeconds: period, TimeoutSeconds: 5, SuccessThreshold: 1, FailureThreshold: failures,
+			PeriodSeconds: period, TimeoutSeconds: timeout, SuccessThreshold: 1, FailureThreshold: failures,
 		}
 	}
-	c.StartupProbe = probe("/livez", 10, 30)
-	c.LivenessProbe = probe("/livez", 10, 6)
-	c.ReadinessProbe = probe("/readyz", 5, 1)
+	c.StartupProbe = probe("/livez", 10, 10, 18)
+	c.LivenessProbe = probe("/livez", 5, 30, 5)
+	c.ReadinessProbe = probe("/readyz", 5, 10, 3)
 	spec.MinReadySeconds = max(spec.MinReadySeconds, 10)
 }

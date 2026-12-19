@@ -161,6 +161,13 @@ func applyPodTemplateSpec(podTemplate *ecv1alpha1.PodTemplate, podSpec *corev1.P
 	}
 }
 
+func applyEtcdResources(resources *ecv1alpha1.EtcdResources, container *corev1.Container) {
+	if resources != nil {
+		container.Resources.Requests = resources.Requests.DeepCopy()
+		container.Resources.Limits = resources.Limits.DeepCopy()
+	}
+}
+
 func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1alpha1.EtcdCluster, c client.Client, replicas int32, scheme *runtime.Scheme) error {
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
@@ -259,6 +266,7 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 	}
 
 	applyPodTemplateSpec(ec.Spec.PodTemplate, &podSpec)
+	applyEtcdResources(ec.Spec.Resources, &podSpec.Containers[0])
 
 	// Prepare pod template metadata
 	podTemplateMetadata := metav1.ObjectMeta{
@@ -375,6 +383,14 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 				}
 				if stsSpec.Template.Spec.Containers[0].ReadinessProbe != nil && sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
 					return errors.New(parallelMigration)
+				}
+				if ec.Spec.Resources == nil {
+					for _, container := range sts.Spec.Template.Spec.Containers {
+						if container.Name == "etcd" {
+							stsSpec.Template.Spec.Containers[0].Resources = container.Resources
+							break
+						}
+					}
 				}
 				sts.Spec.Template = stsSpec.Template
 				sts.Spec.MinReadySeconds = max(sts.Spec.MinReadySeconds, stsSpec.MinReadySeconds)
