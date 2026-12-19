@@ -56,8 +56,10 @@ type EtcdClusterSpec struct {
 
 // EtcdResources describes the compute resources of an etcd member.
 type EtcdResources struct {
+	// Requests specifies the minimum compute resources required by each etcd member.
 	Requests corev1.ResourceList `json:"requests,omitempty"`
-	Limits   corev1.ResourceList `json:"limits,omitempty"`
+	// Limits specifies the maximum compute resources allowed for each etcd member.
+	Limits corev1.ResourceList `json:"limits,omitempty"`
 }
 
 type PodTemplate struct {

@@ -19,6 +19,7 @@ import (
 )
 
 const parallelMigration = "native readiness requires Parallel podManagementPolicy; migrate the immutable StatefulSet policy while preserving Pods and PVCs before enabling probes"
+const resourceParallelMigration = "updating etcd resources requires Parallel podManagementPolicy; migrate the immutable StatefulSet policy while preserving Pods and PVCs before changing resources"
 
 const rolloutPartition = "operator.etcd.io/rollout-partition"
 const stagedScheduling = "operator.etcd.io/staged-scheduling"
@@ -245,8 +246,12 @@ func applyNativeProbes(spec *appsv1.StatefulSetSpec, c *corev1.Container, tag st
 			PeriodSeconds: period, TimeoutSeconds: timeout, SuccessThreshold: 1, FailureThreshold: failures,
 		}
 	}
+	// Align with the HCP probe budgets: readiness 5s x 15 (timeout 10s),
+	// liveness 5s x 5 (timeout 30s), startup 10s x 18 (timeout 10s).
+	// Reconcile applies these unconditionally so existing native-probe clusters
+	// adopt them through a guarded, one-member-at-a-time rollout.
 	c.StartupProbe = probe("/livez", 10, 10, 18)
 	c.LivenessProbe = probe("/livez", 5, 30, 5)
-	c.ReadinessProbe = probe("/readyz", 5, 10, 3)
+	c.ReadinessProbe = probe("/readyz", 5, 10, 15)
 	spec.MinReadySeconds = max(spec.MinReadySeconds, 10)
 }

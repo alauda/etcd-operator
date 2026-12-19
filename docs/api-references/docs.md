@@ -107,6 +107,7 @@ _Appears in:_
 | `size` _integer_ | Size is the expected size of the etcd cluster. |  | Minimum: 1 <br /> |
 | `imageRegistry` _string_ | ImageRegistry specifies the container registry that hosts the etcd images.<br />If unset, it defaults to the value provided via the controller's<br />--image-registry flag, which itself defaults to "gcr.io/etcd-development/etcd". |  |  |
 | `version` _string_ | Version is the expected version of the etcd container image. |  |  |
+| `resources` _[EtcdResources](#etcdresources)_ | Resources manages requests and limits for the etcd container. Omit to<br />leave existing settings unchanged, or specify \{\} to clear both. |  |  |
 | `storageSpec` _[StorageSpec](#storagespec)_ | StorageSpec is the name of the StorageSpec to use for the etcd cluster. If not provided, then each POD just uses the temporary storage inside the container. |  |  |
 | `tls` _[TLSCertificate](#tlscertificate)_ | TLS is the TLS certificate configuration to use for the etcd cluster and etcd operator. |  |  |
 | `etcdOptions` _string array_ | etcd configuration options are passed as command line arguments to the etcd container, refer to etcd documentation for configuration options applicable for the version of etcd being used. |  |  |
@@ -133,6 +134,23 @@ _Appears in:_
 | `affinity` _[Affinity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#affinity-v1-core)_ | Affinity specifies the pod's scheduling constraints. |  |  |
 | `topologySpreadConstraints` _[TopologySpreadConstraint](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#topologyspreadconstraint-v1-core) array_ | TopologySpreadConstraints describes how the pods should be spread across topology domains. |  |  |
 | `priorityClassName` _string_ | PriorityClassName defaults to system-cluster-critical when omitted or empty.<br />Custom priority classes must exist before creating or updating the pod template.<br />During rollout or scale-out, the new Pod must not be able to preempt another<br />etcd member. To raise priority safely, use a class with preemptionPolicy: Never. |  |  |
+
+
+#### EtcdResources
+
+
+
+EtcdResources describes the compute resources of an etcd member.
+
+
+
+_Appears in:_
+- [EtcdClusterSpec](#etcdclusterspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `requests` _[ResourceList](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#resourcelist-v1-core)_ | Requests specifies the minimum compute resources required by each etcd member. |  |  |
+| `limits` _[ResourceList](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#resourcelist-v1-core)_ | Limits specifies the maximum compute resources allowed for each etcd member. |  |  |
 
 
 #### PodMetadata

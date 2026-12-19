@@ -60,10 +60,18 @@ func checkMemberPriority(ctx context.Context, r client.Reader, sts *appsv1.State
 	return nil
 }
 
-// Keep image, arguments and probes unchanged during scheduling repairs.
+// Keep image, arguments and probes unchanged during scheduling or resource repairs.
 func schedulingUpdate(ec *ecv1alpha1.EtcdCluster, sts *appsv1.StatefulSet) *appsv1.StatefulSet {
 	updated := sts.DeepCopy()
 	applyPodTemplateSpec(ec.Spec.PodTemplate, &updated.Spec.Template.Spec)
+	if ec.Spec.Resources != nil {
+		for i := range updated.Spec.Template.Spec.Containers {
+			if updated.Spec.Template.Spec.Containers[i].Name == "etcd" {
+				applyEtcdResources(ec.Spec.Resources, &updated.Spec.Template.Spec.Containers[i])
+				break
+			}
+		}
+	}
 	if equality.Semantic.DeepEqual(sts.Spec.Template.Spec, updated.Spec.Template.Spec) {
 		return nil
 	}
@@ -104,6 +112,9 @@ func repairPendingScheduling(ctx context.Context, c client.Client, ec *ecv1alpha
 // At stable membership, patch only the managed rollout and scheduling fields.
 // Rebuilding the whole StatefulSet would also rewrite defaulted and immutable fields.
 func reconcilePodTemplate(ctx context.Context, c client.Client, ec *ecv1alpha1.EtcdCluster, sts *appsv1.StatefulSet) error {
+	if err := validateEtcdResources(ec.Spec.Resources); err != nil {
+		return err
+	}
 	updated := sts.DeepCopy()
 	podSpec := &updated.Spec.Template.Spec
 	applyPodTemplateSpec(ec.Spec.PodTemplate, podSpec)
@@ -151,6 +162,10 @@ func patchPodTemplate(ctx context.Context, c client.Client, sts, updated *appsv1
 		return fmt.Errorf("refusing to roll StatefulSet %s/%s without persistent etcd data", sts.Namespace, sts.Name)
 	}
 	if !equality.Semantic.DeepEqual(sts.Spec.Template, updated.Spec.Template) {
+		if etcdResourcesChanged(sts, updated) && sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0 &&
+			sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
+			return errors.New(resourceParallelMigration)
+		}
 		if err := checkMemberPriority(ctx, c, updated, partition); err != nil {
 			return err
 		}
@@ -159,6 +174,24 @@ func patchPodTemplate(ctx context.Context, c client.Client, sts, updated *appsv1
 		}
 	}
 	return c.Patch(ctx, updated, client.MergeFromWithOptions(sts, client.MergeFromWithOptimisticLock{}))
+}
+
+func etcdResourcesChanged(before, after *appsv1.StatefulSet) bool {
+	beforeResources, beforeOK := etcdContainerResources(before)
+	afterResources, afterOK := etcdContainerResources(after)
+	if beforeOK != afterOK {
+		return true
+	}
+	return beforeOK && !equality.Semantic.DeepEqual(beforeResources, afterResources)
+}
+
+func etcdContainerResources(sts *appsv1.StatefulSet) (corev1.ResourceRequirements, bool) {
+	for _, container := range sts.Spec.Template.Spec.Containers {
+		if container.Name == "etcd" {
+			return container.Resources, true
+		}
+	}
+	return corev1.ResourceRequirements{}, false
 }
 
 // Include both the RWO claim template or RWX claim and the per-member subpath.
