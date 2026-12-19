@@ -133,6 +133,13 @@ func (r *EtcdClusterReconciler) fetchAndValidateState(ctx context.Context, req c
 		}
 		return nil, ctrl.Result{}, err
 	}
+	if err := validateEtcdResources(ec.Spec.Resources); err != nil {
+		logger.Error(err, "Invalid etcd resources")
+		if r.Recorder != nil {
+			r.Recorder.Event(ec, corev1.EventTypeWarning, "InvalidEtcdResources", err.Error())
+		}
+		return nil, ctrl.Result{}, err
+	}
 
 	// Determine desired etcd image registry
 	if ec.Spec.ImageRegistry == "" {

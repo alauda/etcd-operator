@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -102,6 +103,275 @@ func TestNativeProbes(t *testing.T) {
 			require.Equal(t, "/livez", c.StartupProbe.HTTPGet.Path)
 			require.Equal(t, "/livez", c.LivenessProbe.HTTPGet.Path)
 			require.Equal(t, "/readyz", c.ReadinessProbe.HTTPGet.Path)
+			checkTiming := func(p *corev1.Probe, period, timeout, failures int32) {
+				t.Helper()
+				require.Equal(t, period, p.PeriodSeconds)
+				require.Equal(t, timeout, p.TimeoutSeconds)
+				require.Equal(t, failures, p.FailureThreshold)
+			}
+			checkTiming(c.StartupProbe, 10, 10, 18)
+			checkTiming(c.LivenessProbe, 5, 30, 5)
+			checkTiming(c.ReadinessProbe, 5, 10, 15)
+		})
+	}
+}
+
+func TestEtcdResourcesRollout(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	initial := ec.DeepCopy()
+	require.NoError(t, json.Unmarshal([]byte(`{"resources":{"requests":{"cpu":"300m","memory":"600Mi"}}}`), &initial.Spec))
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), initial, r.Client, 3, r.Scheme))
+	read := func() *appsv1.StatefulSet {
+		sts := &appsv1.StatefulSet{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(ec), sts))
+		return sts
+	}
+	sts := read()
+	resources := sts.Spec.Template.Spec.Containers[0].Resources
+	require.Equal(t, "300m", resources.Requests.Cpu().String())
+	require.Equal(t, "600Mi", resources.Requests.Memory().String())
+	require.Empty(t, resources.Limits)
+	createVoters(t, r.Client, sts, 0, 3)
+	// Omitted resources leave the existing template untouched.
+	require.NoError(t, reconcilePodTemplate(ctx, r.Client, ec, sts))
+	require.Equal(t, sts.ResourceVersion, read().ResourceVersion)
+	require.NoError(t, json.Unmarshal([]byte(`{"resources":{"requests":{"cpu":"400m"},"limits":{"cpu":"1"}}}`), &ec.Spec))
+	sts.Status = appsv1.StatefulSetStatus{CurrentReplicas: 3, UpdatedReplicas: 3, AvailableReplicas: 2, ObservedGeneration: sts.Generation}
+	res, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.NoError(t, err)
+	require.NotZero(t, res.RequeueAfter)
+	require.Equal(t, sts.ResourceVersion, read().ResourceVersion)
+	sts.Status.AvailableReplicas = 3
+	_, err = r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.NoError(t, err)
+	updated := read()
+	require.Equal(t, int32(2), managedPartition(updated))
+	resources = updated.Spec.Template.Spec.Containers[0].Resources
+	require.Equal(t, "400m", resources.Requests.Cpu().String())
+	require.NotContains(t, resources.Requests, corev1.ResourceMemory)
+	require.Equal(t, "1", resources.Limits.Cpu().String())
+	require.NoError(t, reconcilePodTemplate(ctx, r.Client, ec, updated))
+	require.Equal(t, updated.ResourceVersion, read().ResourceVersion)
+}
+
+func TestEtcdResourcesOnRestartFromZero(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		resources *ecv1alpha1.EtcdResources
+		wantCPU   string
+	}{
+		{"preserve", nil, "300m"},
+		{"clear", &ecv1alpha1.EtcdResources{}, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+			ec.Spec.Resources = &ecv1alpha1.EtcdResources{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("300m")}}
+			require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 0, r.Scheme))
+			ec.Spec.Resources = tc.resources
+			require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 1, r.Scheme))
+			sts := &appsv1.StatefulSet{}
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(ec), sts))
+			require.Equal(t, tc.wantCPU, sts.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().String())
+		})
+	}
+}
+
+func TestRepairPendingResourceScheduling(t *testing.T) {
+	initial := &ecv1alpha1.EtcdResources{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("300m"),
+			corev1.ResourceMemory: resource.MustParse("600Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"),
+		},
+	}
+	oversized := &ecv1alpha1.EtcdResources{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("8"),
+		},
+	}
+	for _, tc := range []struct {
+		name         string
+		reverted     *ecv1alpha1.EtcdResources
+		wantRequests corev1.ResourceList
+		wantLimits   corev1.ResourceList
+	}{
+		{
+			name:         "restore previous values",
+			reverted:     initial.DeepCopy(),
+			wantRequests: initial.Requests.DeepCopy(),
+			wantLimits:   initial.Limits.DeepCopy(),
+		},
+		{
+			name:     "clear previous values",
+			reverted: &ecv1alpha1.EtcdResources{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+			ec.Spec.Resources = initial.DeepCopy()
+			require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+			key := client.ObjectKeyFromObject(ec)
+			read := func() *appsv1.StatefulSet {
+				sts := &appsv1.StatefulSet{}
+				require.NoError(t, r.Get(ctx, key, sts))
+				return sts
+			}
+			sts := read()
+			createVoters(t, r.Client, sts, 0, 2)
+			ec.Spec.Resources = oversized.DeepCopy()
+			require.NoError(t, reconcilePodTemplate(ctx, r.Client, ec, sts))
+			rolled := read()
+			require.Equal(t, "8", rolled.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().String())
+			require.Equal(t, int32(2), managedPartition(rolled))
+
+			pending := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: ec.Name + "-2", Namespace: ec.Namespace,
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(rolled, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))},
+			}, Spec: corev1.PodSpec{Priority: &systemPriorityClass().Value}, Status: corev1.PodStatus{Phase: corev1.PodPending}}
+			require.NoError(t, r.Create(ctx, pending))
+			rolled.Status = appsv1.StatefulSetStatus{
+				CurrentRevision: "old", UpdateRevision: "new", AvailableReplicas: 2, ObservedGeneration: rolled.Generation,
+			}
+
+			ec.Spec.Resources = tc.reverted
+			repaired, err := repairPendingScheduling(ctx, r.Client, ec, rolled)
+			require.NoError(t, err)
+			require.True(t, repaired)
+			current := read()
+			container := current.Spec.Template.Spec.Containers[0]
+			require.Equal(t, tc.wantRequests, container.Resources.Requests)
+			require.Equal(t, tc.wantLimits, container.Resources.Limits)
+			require.Equal(t, rolled.Spec.Template.Spec.Containers[0].Image, container.Image)
+			require.Equal(t, rolled.Spec.Template.Spec.Containers[0].Args, container.Args)
+			require.Equal(t, rolled.Spec.Template.Spec.Containers[0].ReadinessProbe, container.ReadinessProbe)
+			require.Equal(t, rolled.Spec.Template.Spec.Containers[0].LivenessProbe, container.LivenessProbe)
+			require.Equal(t, rolled.Spec.Template.Spec.Containers[0].StartupProbe, container.StartupProbe)
+		})
+	}
+}
+
+func TestScaleOutAppliesResourcesBeforeAddingMember(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	ec.Spec.Resources = &ecv1alpha1.EtcdResources{Requests: corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("300m"),
+	}}
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	key := client.ObjectKeyFromObject(ec)
+	sts := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, key, sts))
+	createVoters(t, r.Client, sts, 0, 3)
+	sts.Status = appsv1.StatefulSetStatus{AvailableReplicas: 3, CurrentReplicas: 3, UpdatedReplicas: 3}
+
+	ec.Spec.Size = 5
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{NodeSelector: map[string]string{"pool": "expanded"}}}
+	ec.Spec.Resources = &ecv1alpha1.EtcdResources{Requests: corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("400m"),
+	}}
+	_, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, sts))
+	require.Equal(t, "expanded", sts.Spec.Template.Spec.NodeSelector["pool"])
+	require.Equal(t, "400m", sts.Spec.Template.Spec.Containers[0].Resources.Requests.Cpu().String())
+	require.Equal(t, int32(3), *sts.Spec.Replicas)
+	require.Equal(t, int32(2), managedPartition(sts))
+}
+
+func TestOrderedReadyRejectsResourceUpdate(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6")
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	key := client.ObjectKeyFromObject(ec)
+	sts := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, key, sts))
+	sts.Spec.PodManagementPolicy = appsv1.OrderedReadyPodManagement
+	require.NoError(t, r.Update(ctx, sts))
+	createVoters(t, r.Client, sts, 0, 3)
+	sts.Status = appsv1.StatefulSetStatus{AvailableReplicas: 3, CurrentReplicas: 3, UpdatedReplicas: 3}
+	ec.Spec.Resources = &ecv1alpha1.EtcdResources{Requests: corev1.ResourceList{
+		corev1.ResourceCPU: resource.MustParse("400m"),
+	}}
+
+	require.ErrorContains(t, reconcilePodTemplate(ctx, r.Client, ec, sts), "Parallel")
+	ec.Spec.Size = 5
+	ec.Spec.PodTemplate = &ecv1alpha1.PodTemplate{Spec: &ecv1alpha1.EtcdPodTemplateSpec{NodeSelector: map[string]string{"pool": "expanded"}}}
+	_, err := r.reconcileClusterState(ctx, healthyState(ec, sts))
+	require.ErrorContains(t, err, "Parallel")
+	unchanged := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, key, unchanged))
+	require.Equal(t, sts.ResourceVersion, unchanged.ResourceVersion)
+}
+
+func TestClearEtcdResources(t *testing.T) {
+	ctx := t.Context()
+	r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+	ec.Spec.Resources = &ecv1alpha1.EtcdResources{
+		Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("300m"),
+			corev1.ResourceMemory: resource.MustParse("600Mi"),
+		},
+		Limits: corev1.ResourceList{
+			corev1.ResourceCPU: resource.MustParse("1"),
+		},
+	}
+	require.NoError(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme))
+	key := client.ObjectKeyFromObject(ec)
+	sts := &appsv1.StatefulSet{}
+	require.NoError(t, r.Get(ctx, key, sts))
+	createVoters(t, r.Client, sts, 0, 3)
+	ec.Spec.Resources = &ecv1alpha1.EtcdResources{}
+	require.NoError(t, reconcilePodTemplate(ctx, r.Client, ec, sts))
+	require.NoError(t, r.Get(ctx, key, sts))
+	require.Empty(t, sts.Spec.Template.Spec.Containers[0].Resources.Requests)
+	require.Empty(t, sts.Spec.Template.Spec.Containers[0].Resources.Limits)
+	require.Equal(t, int32(2), managedPartition(sts))
+}
+
+func TestInvalidEtcdResourcesRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		resources *ecv1alpha1.EtcdResources
+		want      string
+	}{
+		{
+			name: "negative request",
+			resources: &ecv1alpha1.EtcdResources{Requests: corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("-1"),
+			}},
+			want: "non-negative",
+		},
+		{
+			name: "invalid resource name",
+			resources: &ecv1alpha1.EtcdResources{Requests: corev1.ResourceList{
+				corev1.ResourceName("not_a_valid_resource"): resource.MustParse("1"),
+			}},
+			want: "not_a_valid_resource",
+		},
+		{
+			name: "request exceeds limit",
+			resources: &ecv1alpha1.EtcdResources{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			},
+			want: "less than or equal",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			r, ec := rolloutFixture(t, "v3.6.13-acp.6", metricsOption)
+			ec.Spec.Resources = tc.resources
+			require.NoError(t, r.Update(ctx, ec))
+			state, _, err := r.fetchAndValidateState(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(ec)})
+			require.ErrorContains(t, err, tc.want)
+			require.Nil(t, state)
+			require.ErrorContains(t, createOrPatchStatefulSet(ctx, log.FromContext(ctx), ec, r.Client, 3, r.Scheme), tc.want)
+			_, err = getStatefulSet(ctx, r.Client, ec.Name, ec.Namespace)
+			require.Error(t, err)
 		})
 	}
 }

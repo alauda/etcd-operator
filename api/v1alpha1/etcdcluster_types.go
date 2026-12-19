@@ -41,6 +41,9 @@ type EtcdClusterSpec struct {
 	ImageRegistry string `json:"imageRegistry,omitempty"`
 	// Version is the expected version of the etcd container image.
 	Version string `json:"version"`
+	// Resources manages requests and limits for the etcd container. Omit to
+	// leave existing settings unchanged, or specify {} to clear both.
+	Resources *EtcdResources `json:"resources,omitempty"`
 	// StorageSpec is the name of the StorageSpec to use for the etcd cluster. If not provided, then each POD just uses the temporary storage inside the container.
 	StorageSpec *StorageSpec `json:"storageSpec,omitempty"`
 	// TLS is the TLS certificate configuration to use for the etcd cluster and etcd operator.
@@ -49,6 +52,14 @@ type EtcdClusterSpec struct {
 	EtcdOptions []string `json:"etcdOptions,omitempty"`
 	// PodTemplate is the pod template to use for the etcd cluster.
 	PodTemplate *PodTemplate `json:"podTemplate,omitempty"`
+}
+
+// EtcdResources describes the compute resources of an etcd member.
+type EtcdResources struct {
+	// Requests specifies the minimum compute resources required by each etcd member.
+	Requests corev1.ResourceList `json:"requests,omitempty"`
+	// Limits specifies the maximum compute resources allowed for each etcd member.
+	Limits corev1.ResourceList `json:"limits,omitempty"`
 }
 
 type PodTemplate struct {

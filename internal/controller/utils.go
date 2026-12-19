@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -161,7 +162,98 @@ func applyPodTemplateSpec(podTemplate *ecv1alpha1.PodTemplate, podSpec *corev1.P
 	}
 }
 
+func applyEtcdResources(resources *ecv1alpha1.EtcdResources, container *corev1.Container) {
+	if resources != nil {
+		container.Resources.Requests = resources.Requests.DeepCopy()
+		container.Resources.Limits = resources.Limits.DeepCopy()
+	}
+}
+
+func validateEtcdResources(resources *ecv1alpha1.EtcdResources) error {
+	if resources == nil {
+		return nil
+	}
+	for _, field := range []struct {
+		name string
+		list corev1.ResourceList
+	}{
+		{name: "requests", list: resources.Requests},
+		{name: "limits", list: resources.Limits},
+	} {
+		for name, quantity := range field.list {
+			if err := validateContainerResourceName(name); err != nil {
+				return fmt.Errorf("spec.resources.%s.%s: %w", field.name, name, err)
+			}
+			if quantity.Sign() < 0 {
+				return fmt.Errorf("spec.resources.%s.%s: quantity %s must be non-negative", field.name, name, quantity.String())
+			}
+		}
+	}
+	for name, request := range resources.Requests {
+		limit, ok := resources.Limits[name]
+		if !ok {
+			if !overcommitAllowed(name) {
+				return fmt.Errorf("spec.resources.limits.%s: limit must be set for non-overcommittable resource", name)
+			}
+			continue
+		}
+		if request.Cmp(limit) != 0 && !overcommitAllowed(name) {
+			return fmt.Errorf("spec.resources.requests.%s: %s must equal limit %s", name, request.String(), limit.String())
+		}
+		if request.Cmp(limit) > 0 {
+			return fmt.Errorf("spec.resources.requests.%s: %s must be less than or equal to limit %s", name, request.String(), limit.String())
+		}
+	}
+	return nil
+}
+
+func validateContainerResourceName(name corev1.ResourceName) error {
+	value := string(name)
+	if errs := validation.IsQualifiedName(value); len(errs) > 0 {
+		return fmt.Errorf("invalid resource name %q: %s", value, strings.Join(errs, "; "))
+	}
+	if !strings.Contains(value, "/") {
+		if !standardContainerResourceName(name) {
+			return fmt.Errorf("resource name %q must be a standard container resource or fully qualified", value)
+		}
+		return nil
+	}
+	if nativeResourceName(name) || extendedResourceName(name) {
+		return nil
+	}
+	return fmt.Errorf("resource name %q does not follow the extended resource naming convention", value)
+}
+
+func standardContainerResourceName(name corev1.ResourceName) bool {
+	switch name {
+	case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage:
+		return true
+	default:
+		return strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)
+	}
+}
+
+func nativeResourceName(name corev1.ResourceName) bool {
+	value := string(name)
+	return !strings.Contains(value, "/") || strings.Contains(value, corev1.ResourceDefaultNamespacePrefix)
+}
+
+func extendedResourceName(name corev1.ResourceName) bool {
+	value := string(name)
+	if strings.HasPrefix(value, corev1.DefaultResourceRequestsPrefix) {
+		return false
+	}
+	return len(validation.IsQualifiedName(corev1.DefaultResourceRequestsPrefix+value)) == 0
+}
+
+func overcommitAllowed(name corev1.ResourceName) bool {
+	return nativeResourceName(name) && !strings.HasPrefix(string(name), corev1.ResourceHugePagesPrefix)
+}
+
 func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1alpha1.EtcdCluster, c client.Client, replicas int32, scheme *runtime.Scheme) error {
+	if err := validateEtcdResources(ec.Spec.Resources); err != nil {
+		return err
+	}
 	sts := &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ec.Name,
@@ -259,6 +351,7 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 	}
 
 	applyPodTemplateSpec(ec.Spec.PodTemplate, &podSpec)
+	applyEtcdResources(ec.Spec.Resources, &podSpec.Containers[0])
 
 	// Prepare pod template metadata
 	podTemplateMetadata := metav1.ObjectMeta{
@@ -375,6 +468,14 @@ func createOrPatchStatefulSet(ctx context.Context, logger logr.Logger, ec *ecv1a
 				}
 				if stsSpec.Template.Spec.Containers[0].ReadinessProbe != nil && sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement {
 					return errors.New(parallelMigration)
+				}
+				if ec.Spec.Resources == nil {
+					for _, container := range sts.Spec.Template.Spec.Containers {
+						if container.Name == "etcd" {
+							stsSpec.Template.Spec.Containers[0].Resources = container.Resources
+							break
+						}
+					}
 				}
 				sts.Spec.Template = stsSpec.Template
 				sts.Spec.MinReadySeconds = max(sts.Spec.MinReadySeconds, stsSpec.MinReadySeconds)
